@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"flag"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +14,7 @@ import (
 	"time"
 )
 
-// ==========  Helper Functions ========== //
+// ========== Helper Functions ========== //
 
 func isValidDir(path string) bool {
 	info, err := os.Stat(path)
@@ -22,73 +24,122 @@ func isValidDir(path string) bool {
 	return info.IsDir()
 }
 
-func getNetbirdDir() string {
-	if dir := os.Getenv("NETBIRD_DIR"); dir != "" && isValidDir(dir) {
-		fmt.Printf("[info] Using Netbird directory from environment variable: %s\n", dir)
-		return dir
-	} else if dir != "" {
-		fmt.Printf("[error] Invalid directory in environment variable: %s\n", dir)
+func parseEnvLineValue(line, key string) string {
+	prefix := key + "="
+	if !strings.HasPrefix(line, prefix) {
+		return ""
 	}
-	
-	file, err := os.Open(".env")
-	if err == nil {
-		defer file.Close()
+
+	value := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+	return strings.Trim(value, `"'`)
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]struct{})
+	result := make([]string, 0, len(values))
+
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+
+	return result
+}
+
+func envFileCandidates() []string {
+	var candidates []string
+
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(wd, ".env"))
+	}
+
+	if exePath, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exePath), ".env"))
+	}
+
+	candidates = append(candidates, ".env")
+	return uniqueStrings(candidates)
+}
+
+func loadEnvValue(key string) string {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		return strings.Trim(value, `"'`)
+	}
+
+	for _, path := range envFileCandidates() {
+		file, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+
 		scanner := bufio.NewScanner(file)
 		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if strings.HasPrefix(line, "NETBIRD_DIR=") {
-				dir := strings.TrimPrefix(line, "NETBIRD_DIR=")
-				dir = strings.Trim(dir, `"'`)
-				if isValidDir(dir) {
-					fmt.Printf("[info] Using Netbird directory from .env file: %s\n", dir)
-					return dir
-				} else {
-					fmt.Printf("[error] Invalid directory in .env file: %s\n", dir)
-				}
+			if value := parseEnvLineValue(scanner.Text(), key); value != "" {
+				_ = file.Close()
+				return value
 			}
 		}
+		_ = file.Close()
+
+		if err := scanner.Err(); err != nil {
+			log.Printf("[warn] failed to read env file %s: %v", path, err)
+		}
 	}
+
+	return ""
+}
+
+func getNetbirdDir() string {
+	if dir := strings.TrimSpace(os.Getenv("NETBIRD_DIR")); dir != "" {
+		dir = strings.Trim(dir, `"'`)
+		if isValidDir(dir) {
+			fmt.Printf("[info] Using Netbird directory from environment variable: %s\n", dir)
+			return dir
+		}
+		fmt.Printf("[error] Invalid directory in environment variable: %s\n", dir)
+	}
+
+	if dir := loadEnvValue("NETBIRD_DIR"); dir != "" {
+		if isValidDir(dir) {
+			fmt.Printf("[info] Using Netbird directory from .env file: %s\n", dir)
+			return dir
+		}
+		fmt.Printf("[error] Invalid directory in .env file: %s\n", dir)
+	}
+
 	return ""
 }
 
 func getBackupDir() string {
-	if dir := os.Getenv("BACKUP_DIR"); dir != "" {
+	if dir := strings.TrimSpace(os.Getenv("BACKUP_DIR")); dir != "" {
 		dir = strings.Trim(dir, `"'`)
 		fmt.Printf("[info] Using backup directory from environment variable: %s\n", dir)
 		return dir
 	}
 
-	file, err := os.Open(".env")
-	if err == nil {
-		defer file.Close()
-		scanner := bufio.NewScanner(file)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if strings.HasPrefix(line, "BACKUP_DIR=") {
-				dir := strings.TrimPrefix(line, "BACKUP_DIR=")
-				dir = strings.Trim(dir, `"'`)
-				if dir != "" {
-					fmt.Printf("[info] Using backup directory from .env file: %s\n", dir)
-					return dir
-				}
-			}
-		}
+	if dir := loadEnvValue("BACKUP_DIR"); dir != "" {
+		fmt.Printf("[info] Using backup directory from .env file: %s\n", dir)
+		return dir
 	}
 
-	defaultDir := "./backups"
-	return defaultDir
+	return "./backups"
 }
 
 func getNetbirdVolumeFolders() ([]string, error) {
-	cmd := exec.Command("sudo", "ls", "/var/lib/docker/volumes")
-	output, err := cmd.Output()
+	cmd := exec.Command("sudo", "docker", "volume", "ls", "--format", "{{.Name}}")
+	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("failed to list docker volumes: %w", err)
+		return nil, fmt.Errorf("failed to list docker volumes: %w: %s", err, strings.TrimSpace(string(output)))
 	}
 
 	var matchedVolumes []string
-	lines := strings.Split(string(output), "\n")
-
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if strings.Contains(line, "netbird") {
@@ -97,7 +148,7 @@ func getNetbirdVolumeFolders() ([]string, error) {
 	}
 
 	if len(matchedVolumes) == 0 {
-		return nil, fmt.Errorf("no NetBird volumes found in /var/lib/docker/volumes")
+		return nil, fmt.Errorf("no NetBird volumes found using docker volume ls")
 	}
 
 	return matchedVolumes, nil
@@ -105,7 +156,7 @@ func getNetbirdVolumeFolders() ([]string, error) {
 
 func ensureBackupDirExists(backupDir string) error {
 	if info, err := os.Stat(backupDir); os.IsNotExist(err) {
-		if err := os.MkdirAll(backupDir, 0755); err != nil {
+		if err := os.MkdirAll(backupDir, 0o755); err != nil {
 			return fmt.Errorf("[error] failed to create backup directory: %v", err)
 		}
 		fmt.Printf("[info] Backup directory created: %s\n", backupDir)
@@ -114,32 +165,35 @@ func ensureBackupDirExists(backupDir string) error {
 	} else if !info.IsDir() {
 		return fmt.Errorf("[error] backup path exists but is not a directory: %s", backupDir)
 	}
+
 	return nil
 }
 
+func buildBackupFileName(prefix, timeStamp string) string {
+	return fmt.Sprintf("%s_%s.tar.gz", prefix, timeStamp)
+}
+
 func bkpNetbirdConfig(netbirdDir, backupDir, timeStamp string) error {
-	backupFileName := fmt.Sprintf("netbird-config-backup_%s.tar.gz", timeStamp)
+	backupFileName := buildBackupFileName("netbird-config-backup", timeStamp)
 	backupFile := filepath.Join(backupDir, backupFileName)
-	cmd := exec.Command("sudo", "tar", "-czf", backupFile, "--exclude=backups", "-C", netbirdDir, ".")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("[error] failed to create backup: %v", err)
+
+	if err := runSudoCommand(netbirdDir, "tar", "-czf", backupFile, "--exclude=backups", "-C", netbirdDir, "."); err != nil {
+		return fmt.Errorf("[error] failed to create backup: %w", err)
 	}
+
 	return nil
 }
 
 func bkpNetbirdVolumes(netbirdVolumesFolders []string, backupDir, timeStamp string) error {
-	backupFileName := fmt.Sprintf("netbird-volumes-backup_%s.tar.gz", timeStamp)
+	backupFileName := buildBackupFileName("netbird-volumes-backup", timeStamp)
 	backupFile := filepath.Join(backupDir, backupFileName)
 	args := []string{"tar", "-czf", backupFile, "-C", "/var/lib/docker/volumes"}
 	args = append(args, netbirdVolumesFolders...)
-	cmd := exec.Command("sudo", args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("[error] failed to create volume backup: %v", err)
+
+	if err := runSudoCommand("", args...); err != nil {
+		return fmt.Errorf("[error] failed to create volume backup: %w", err)
 	}
+
 	return nil
 }
 
@@ -156,7 +210,6 @@ func getAvailableBackups(backupDir string) ([]string, error) {
 		}
 		name := entry.Name()
 
-		// Extrai o timestamp dos arquivos de configuracao ou volumes
 		if strings.HasPrefix(name, "netbird-config-backup_") && strings.HasSuffix(name, ".tar.gz") {
 			ts := strings.TrimPrefix(name, "netbird-config-backup_")
 			ts = strings.TrimSuffix(ts, ".tar.gz")
@@ -177,7 +230,6 @@ func getAvailableBackups(backupDir string) ([]string, error) {
 		return nil, fmt.Errorf("no backup files found in %s", backupDir)
 	}
 
-	// Ordena em ordem decrescente (mais recente primeiro)
 	sort.Slice(timestamps, func(i, j int) bool {
 		return timestamps[i] > timestamps[j]
 	})
@@ -186,7 +238,7 @@ func getAvailableBackups(backupDir string) ([]string, error) {
 }
 
 func selectBackupInteractively(timestamps []string) (string, error) {
-	pageSize := 5 // Quantidade de backups exibidos por pagina
+	pageSize := 5
 	totalPages := (len(timestamps) + pageSize - 1) / pageSize
 	currentPage := 0
 
@@ -205,7 +257,6 @@ func selectBackupInteractively(timestamps []string) (string, error) {
 		}
 		fmt.Println("---------------------------------------")
 
-		// Monta as opcoes de navegacao
 		var options []string
 		if currentPage < totalPages-1 {
 			options = append(options, "'n' next page")
@@ -242,7 +293,6 @@ func selectBackupInteractively(timestamps []string) (string, error) {
 				fmt.Println("[warn] You are already on the first page.")
 			}
 		} else {
-			// Tenta converter a escolha para numero de indice
 			choice, err := strconv.Atoi(input)
 			if err != nil || choice < 1 || choice > len(timestamps) {
 				fmt.Printf("[error] Invalid choice '%s'. Enter a number between 1 and %d.\n", input, len(timestamps))
@@ -253,12 +303,35 @@ func selectBackupInteractively(timestamps []string) (string, error) {
 	}
 }
 
+func confirmAction(prompt string) bool {
+	fmt.Printf("%s [Y/n]: ", prompt)
+
+	scanner := bufio.NewScanner(os.Stdin)
+	if !scanner.Scan() {
+		if err := scanner.Err(); err != nil {
+			log.Printf("[warn] failed to read input: %v", err)
+		}
+		return false
+	}
+
+	input := strings.TrimSpace(strings.ToLower(scanner.Text()))
+	return input == "" || input == "y" || input == "yes"
+}
+
+func runSudoCommand(dir string, args ...string) error {
+	cmd := exec.Command("sudo", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
 func restoreNetbirdConfig(backupDir, netbirdDir, timeStamp string) error {
-	// 1. Monta o nome do arquivo exatamente no mesmo padrão gerado no backup
-	backupFileName := fmt.Sprintf("netbird-config-backup_%s.tar.gz", timeStamp)
+	backupFileName := buildBackupFileName("netbird-config-backup", timeStamp)
 	backupFile := filepath.Join(backupDir, backupFileName)
 
-	// 2. Valida se o arquivo de backup realmente existe
 	if info, err := os.Stat(backupFile); os.IsNotExist(err) {
 		return fmt.Errorf("[error] config backup file not found: %s", backupFile)
 	} else if err != nil {
@@ -267,12 +340,7 @@ func restoreNetbirdConfig(backupDir, netbirdDir, timeStamp string) error {
 		return fmt.Errorf("[error] expected a file but found directory: %s", backupFile)
 	}
 
-	// 3. Executa o tar para descompactar os arquivos na pasta do NetBird (-C netbirdDir)
-	cmd := exec.Command("sudo", "tar", "-xzf", backupFile, "-C", netbirdDir)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Run(); err != nil {
+	if err := runSudoCommand("", "tar", "-xzf", backupFile, "-C", netbirdDir); err != nil {
 		return fmt.Errorf("[error] failed to extract config backup: %w", err)
 	}
 
@@ -281,11 +349,9 @@ func restoreNetbirdConfig(backupDir, netbirdDir, timeStamp string) error {
 }
 
 func restoreNetbirdVolumes(backupDir, timeStamp string) error {
-	// 1. Monta o nome do arquivo de backup dos volumes
-	backupFileName := fmt.Sprintf("netbird-volumes-backup_%s.tar.gz", timeStamp)
+	backupFileName := buildBackupFileName("netbird-volumes-backup", timeStamp)
 	backupFile := filepath.Join(backupDir, backupFileName)
 
-	// 2. Valida se o arquivo de backup realmente existe no disco
 	if info, err := os.Stat(backupFile); os.IsNotExist(err) {
 		return fmt.Errorf("[error] volumes backup file not found: %s", backupFile)
 	} else if err != nil {
@@ -294,12 +360,7 @@ func restoreNetbirdVolumes(backupDir, timeStamp string) error {
 		return fmt.Errorf("[error] expected a file but found directory: %s", backupFile)
 	}
 
-	// 3. Executa o tar com sudo para descompactar diretamente em /var/lib/docker/volumes
-	cmd := exec.Command("sudo", "tar", "-xzf", backupFile, "-C", "/var/lib/docker/volumes")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Run(); err != nil {
+	if err := runSudoCommand("", "tar", "-xzf", backupFile, "-C", "/var/lib/docker/volumes"); err != nil {
 		return fmt.Errorf("[error] failed to extract volumes backup: %w", err)
 	}
 
@@ -310,12 +371,8 @@ func restoreNetbirdVolumes(backupDir, timeStamp string) error {
 // ========== Main Functions ========== //
 
 func startNetbird(netbirdDir string) error {
-	cmd := exec.Command("sudo", "docker", "compose", "up", "-d")
-	cmd.Dir = netbirdDir
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("[error] failed to start Netbird: %v", err)
+	if err := runSudoCommand(netbirdDir, "docker", "compose", "up", "-d"); err != nil {
+		return fmt.Errorf("[error] failed to start Netbird: %w", err)
 	}
 
 	fmt.Println("[info] Netbird services started successfully.")
@@ -323,12 +380,8 @@ func startNetbird(netbirdDir string) error {
 }
 
 func stopNetbird(netbirdDir string) error {
-	cmd := exec.Command("sudo", "docker", "compose", "down")
-	cmd.Dir = netbirdDir
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("[error] failed to stop Netbird: %v", err)
+	if err := runSudoCommand(netbirdDir, "docker", "compose", "down"); err != nil {
+		return fmt.Errorf("[error] failed to stop Netbird: %w", err)
 	}
 
 	fmt.Println("[info] Netbird services stopped successfully.")
@@ -351,100 +404,93 @@ func backupNetbird(netbirdDir, backupDir string, isSafetyBackup bool) error {
 	if err := ensureBackupDirExists(backupDir); err != nil {
 		return err
 	}
+
 	netbirdVolumesFolders, err := getNetbirdVolumeFolders()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[error] failed to discover NetBird volumes: %w", err)
 	}
+
 	fmt.Println("[info] Stopping Netbird services before backup...")
 	if err := stopNetbird(netbirdDir); err != nil {
-		fmt.Fprintf(os.Stderr, "Error stopping Netbird: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[error] failed to stop Netbird before backup: %w", err)
 	}
+
 	fmt.Println("[info] Backing up Netbird configuration")
 	if err := bkpNetbirdConfig(netbirdDir, backupDir, timeStamp); err != nil {
 		return err
 	}
+
 	fmt.Println("[info] Backing up Netbird volumes")
 	if err := bkpNetbirdVolumes(netbirdVolumesFolders, backupDir, timeStamp); err != nil {
 		return err
 	}
+
 	if !isSafetyBackup {
 		fmt.Println("[info] Starting Netbird services after backup...")
 		if err := startNetbird(netbirdDir); err != nil {
-			fmt.Fprintf(os.Stderr, "Error starting Netbird: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("[error] failed to start Netbird after backup: %w", err)
 		}
 	}
+
 	fmt.Println("[info] Backup completed successfully.")
 	return nil
 }
 
-func restoreNetbird(netbirdDir, backupDir string) error {
+func restoreNetbird(netbirdDir, backupDir string, force bool) error {
 	timestamps, err := getAvailableBackups(backupDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	if len(timestamps) == 0 {
-		fmt.Println("[info] No available backups to restore.")
-		os.Exit(1)
+		return fmt.Errorf("[error] no available backups to restore")
 	}
+
 	selectedTimestamp, err := selectBackupInteractively(timestamps)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	fmt.Printf("[info] Selected backup timestamp: %s\n", selectedTimestamp)
-	fmt.Println("[info] Stopping Netbird services before restoration...")
-	if err := stopNetbird(netbirdDir); err != nil {
-		fmt.Fprintf(os.Stderr, "Error stopping Netbird: %v\n", err)
-		os.Exit(1)
+
+	if !force {
+		fmt.Println("[info] Before restoring, it is recommended to create a safety backup.")
+		if confirmAction("Do you want to create a safety backup before restoring?") {
+			if err := backupNetbird(netbirdDir, backupDir, true); err != nil {
+				return fmt.Errorf("[error] failed to create safety backup before restoration: %w", err)
+			}
+		}
 	}
+
 	fmt.Println("[info] Restoring configuration...")
 	if err := restoreNetbirdConfig(backupDir, netbirdDir, selectedTimestamp); err != nil {
-		fmt.Fprintf(os.Stderr, "Error restoring configuration: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[error] failed to restore configuration: %w", err)
 	}
+
 	fmt.Println("[info] Restoring volumes...")
 	if err := restoreNetbirdVolumes(backupDir, selectedTimestamp); err != nil {
-		fmt.Fprintf(os.Stderr, "Error restoring volumes: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[error] failed to restore volumes: %w", err)
 	}
+
 	fmt.Println("[info] Starting Netbird services after restoration...")
 	if err := startNetbird(netbirdDir); err != nil {
-		fmt.Fprintf(os.Stderr, "Error starting Netbird: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[error] failed to start Netbird after restoration: %w", err)
 	}
+
 	return nil
 }
 
 func upgradeNetbird(netbirdDir, backupDir string) error {
-	// 1. Executa o backup de segurança automático antes do upgrade
 	fmt.Println("[info] Creating a safety backup before pulling updates...")
 	if err := backupNetbird(netbirdDir, backupDir, true); err != nil {
 		return fmt.Errorf("[error] safety backup failed, aborting upgrade: %w", err)
 	}
 
-	// 2. Baixa as imagens definidas no docker-compose.yml
 	fmt.Println("[info] Pulling latest Netbird Docker images via compose...")
-	cmdPull := exec.Command("sudo", "docker", "compose", "pull")
-	cmdPull.Dir = netbirdDir
-	cmdPull.Stdout = os.Stdout
-	cmdPull.Stderr = os.Stderr
-
-	if err := cmdPull.Run(); err != nil {
+	if err := runSudoCommand(netbirdDir, "docker", "compose", "pull"); err != nil {
 		return fmt.Errorf("[error] failed to pull Docker Compose images: %w", err)
 	}
 
-	// 4. Força a recriação de todos os contêineres com as novas imagens
 	fmt.Println("[info] Recreating and restarting Netbird containers...")
-	cmdUp := exec.Command("sudo", "docker", "compose", "up", "-d", "--force-recreate")
-	cmdUp.Dir = netbirdDir
-	cmdUp.Stdout = os.Stdout
-	cmdUp.Stderr = os.Stderr
-
-	if err := cmdUp.Run(); err != nil {
+	if err := runSudoCommand(netbirdDir, "docker", "compose", "up", "-d", "--force-recreate"); err != nil {
 		return fmt.Errorf("[error] failed to start updated containers: %w", err)
 	}
 
@@ -452,73 +498,93 @@ func upgradeNetbird(netbirdDir, backupDir string) error {
 	return nil
 }
 
+func printUsage() {
+	fmt.Println("Usage: nb <command> [options]")
+	fmt.Println("Options:")
+	fmt.Println("  - start")
+	fmt.Println("  - stop")
+	fmt.Println("  - restart")
+	fmt.Println("  - backup")
+	fmt.Println("  - restore")
+	fmt.Println("  - upgrade")
+	fmt.Println()
+	fmt.Println("Additional options:")
+	fmt.Println("  -netbird-dir <path>")
+	fmt.Println("  -backup-dir <path>")
+	fmt.Println("  -force")
+	fmt.Println("  -dry-run")
+}
+
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Println("Usage: nb <command>")
-		fmt.Println("Options:")
-		fmt.Println("  - start")
-		fmt.Println("  - stop")
-		fmt.Println("  - restart")
-		fmt.Println("  - backup")
-		fmt.Println("  - restore")
-		fmt.Println("  - upgrade")
+	var netbirdDir string
+	var backupDir string
+	var force bool
+	var dryRun bool
+
+	flag.StringVar(&netbirdDir, "netbird-dir", "", "caminho do diretório do NetBird")
+	flag.StringVar(&backupDir, "backup-dir", "", "caminho do diretório de backups")
+	flag.BoolVar(&force, "force", false, "não pedir confirmação em operações destrutivas")
+	flag.BoolVar(&dryRun, "dry-run", false, "executar em modo de simulação")
+	flag.Parse()
+
+	if flag.NArg() < 1 {
+		printUsage()
 		os.Exit(1)
 	}
 
-	command := os.Args[1]
-
-	netbirdDir := getNetbirdDir()
+	command := flag.Arg(0)
 	if netbirdDir == "" {
-		fmt.Println("[error] Failed to determine Netbird directory.")
-		os.Exit(1)
+		netbirdDir = getNetbirdDir()
 	}
-	backupDir := getBackupDir()
-	if backupDir == "" {
-		fmt.Println("[error] Failed to determine backup directory.")
-		os.Exit(1)
-	}
-	
-	switch command {
-		case "start":
-			fmt.Println("[info] Starting Netbird services...")
-			if err := startNetbird(netbirdDir); err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
-		case "stop":
-			fmt.Println("[info] Stopping Netbird services...")
-			if err := stopNetbird(netbirdDir); err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
-		case "restart":
-			fmt.Println("[info] Restarting Netbird services...")
-			if err := restartNetbird(netbirdDir); err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
-		case "backup", "bkp":
-			fmt.Println("[info] Starting Netbird backup process...")
-			if err := backupNetbird(netbirdDir, backupDir, false); err != nil {
-				fmt.Fprintf(os.Stderr, "Error during backup: %v\n", err)
-				os.Exit(1)
-			}
-		case "restore":
-			fmt.Println("[info] Start Netbird restoration process...")
-			if err := restoreNetbird(netbirdDir, backupDir); err != nil {
-				fmt.Fprintf(os.Stderr, "Error during restoration: %v\n", err)
-				os.Exit(1)
-			}
-			fmt.Println("[info] Netbird restoration completed successfully.")
-		case "upgrade", "update":
-			fmt.Println("[info] Starting Netbird upgrade process...")
-			if err := upgradeNetbird(netbirdDir, backupDir); err != nil {
-				fmt.Fprintf(os.Stderr, "Error during upgrade: %v\n", err)
-				os.Exit(1)
-			}
-		default:
-			fmt.Printf("[error] Unknown command: %s\n", command)
-			os.Exit(1)
+	if netbirdDir == "" {
+		log.Fatal("[error] Failed to determine Netbird directory.")
 	}
 
+	if backupDir == "" {
+		backupDir = getBackupDir()
+	}
+	if backupDir == "" {
+		log.Fatal("[error] Failed to determine backup directory.")
+	}
+
+	if dryRun {
+		fmt.Printf("[info] Dry run enabled. The command '%s' would be executed.\n", command)
+		return
+	}
+
+	switch command {
+	case "start":
+		fmt.Println("[info] Starting Netbird services...")
+		if err := startNetbird(netbirdDir); err != nil {
+			log.Fatalf("Error: %v", err)
+		}
+	case "stop":
+		fmt.Println("[info] Stopping Netbird services...")
+		if err := stopNetbird(netbirdDir); err != nil {
+			log.Fatalf("Error: %v", err)
+		}
+	case "restart":
+		fmt.Println("[info] Restarting Netbird services...")
+		if err := restartNetbird(netbirdDir); err != nil {
+			log.Fatalf("Error: %v", err)
+		}
+	case "backup", "bkp":
+		fmt.Println("[info] Starting Netbird backup process...")
+		if err := backupNetbird(netbirdDir, backupDir, false); err != nil {
+			log.Fatalf("Error during backup: %v", err)
+		}
+	case "restore":
+		fmt.Println("[info] Start Netbird restoration process...")
+		if err := restoreNetbird(netbirdDir, backupDir, force); err != nil {
+			log.Fatalf("Error during restoration: %v", err)
+		}
+		fmt.Println("[info] Netbird restoration completed successfully.")
+	case "upgrade", "update":
+		fmt.Println("[info] Starting Netbird upgrade process...")
+		if err := upgradeNetbird(netbirdDir, backupDir); err != nil {
+			log.Fatalf("Error during upgrade: %v", err)
+		}
+	default:
+		log.Fatalf("[error] Unknown command: %s", command)
+	}
 }
