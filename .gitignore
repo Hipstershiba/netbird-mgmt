@@ -37,6 +37,7 @@ go.work.sum
 
 # Local build/runtime artifacts
 /netbird-mgmt
+/dist/
 *.log
 /logs/
 /backups/
