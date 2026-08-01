@@ -34,3 +34,10 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Local build/runtime artifacts
+/netbird-mgmt
+*.log
+/logs/
+/backups/
+config.json
